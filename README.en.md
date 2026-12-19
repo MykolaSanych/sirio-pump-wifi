@@ -107,6 +107,25 @@ connect (`siriopump`) → open `http://192.168.4.1` → set up Wi-Fi.
 Browser → `http://<ip>/update` (admin / PIN), or
 `curl -F "image=@firmware.bin" http://<ip>/update -u admin:1230`.
 
+### MQTT (v2.1+, optional)
+
+**WiFi** tab → "MQTT": broker, port, login, password (stored in EEPROM, never shown back).
+When enabled the module publishes `budynok/sirio/online` (LWT, retained), `budynok/sirio/state`
+(same JSON as `/ajax/get-registers?key=001`, retained), `budynok/sirio/tele` (motor, alarm,
+current, voltage, frequency, pressure, flow, water counter, run hours, error counters) and
+`budynok/sirio/event` (motor started/stopped, alarm counter increased).
+Rate (v2.6): every second while the motor runs or an alarm is active; otherwise tele every 5 s,
+state every 10 s; motor/alarm changes or a ≥ 0.2 bar pressure change are published at once.
+
+### Live values (v2.3) and water metering (v2.4+)
+
+Pressure, frequency, current, voltage, "motor running" and active alarm are read from the status
+registers (layout in [docs/J12_PROTOCOL.md](docs/J12_PROTOCOL.md)); `/ajax/raw` dumps raw register
+bytes. Water use is estimated without a meter: with the pump idle — from the tank pressure drop
+(Boyle's law, tank volume and pre-charge), short runs — extrapolated, long runs (> 60 s) — from the
+Q–H curve and well depth (auto-learned or set manually). Settings: `GET/POST /ajax/water`;
+status fields `flowLpm` and `waterL`.
+
 ---
 
 ## Web UI — `webui/app/`

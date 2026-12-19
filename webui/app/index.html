@@ -313,6 +313,18 @@
       <button id="ipSave" class="power" style="background:var(--accent)">Зберегти IP</button>
       <p class="warnnote">Зміна IP може зробити модуль недоступним за поточною адресою — тоді відкрий нову (і перезапусти проксі з новим --module).</p>
     </div>
+    <div class="card">
+      <div class="bar"><h2>MQTT (розумний дім)</h2><span id="mqState" class="netinfo"></span></div>
+      <label><input type="checkbox" id="mqOn"> Публікувати стан, роботу насоса й аварії на брокер</label>
+      <div class="ipfields">
+        <div class="iprow"><span>Брокер</span><input id="mqHost" inputmode="decimal" placeholder="172.17.0.2"></div>
+        <div class="iprow"><span>Порт</span><input id="mqPort" inputmode="numeric" placeholder="1883"></div>
+        <div class="iprow"><span>Логін</span><input id="mqUser" placeholder="sirio"></div>
+        <div class="iprow"><span>Пароль</span><input id="mqPass" type="password" placeholder="(не змінювати)"></div>
+      </div>
+      <button id="mqSave" class="power" style="background:var(--accent)">Зберегти MQTT</button>
+      <p class="warnnote">Теми budynok/sirio/… (online, state, tele, event). Пароль модуль назад не показує.</p>
+    </div>
   </div>
 </div>
 
@@ -472,7 +484,7 @@ function renderHeader(s){           // постійний заголовок (у
   else { st.className="sb-state"; st.textContent="○ Стоп"; }
   $("sbPress").textContent=d1(s.press); $("sbFreq").textContent=s.freq;
   $("sbVolt").textContent=s.volt; $("sbAmp").textContent=d1(s.amp);
-  const fl=estFlow(s), ft=$("sbFlowTile");
+  const fl=(s.flowLpm!=null ? +s.flowLpm : estFlow(s)), ft=$("sbFlowTile");   // прошивка v2.4+ рахує сама (бак + крива)
   if(fl!=null){ ft.classList.remove("hidden"); $("sbFlow").textContent=fmtFlow(fl); }
   else ft.classList.add("hidden");
   const p=$("power");
@@ -770,7 +782,7 @@ function renderPumpTable(){
     box.appendChild(row);
   });
 }
-$("pumpAdd").onclick=()=>{ if(pumpRows.length<8){ pumpRows.push({q:"",h:""}); renderPumpTable(); } };
+$("pumpAdd").onclick=()=>{ if(pumpRows.length<10){ pumpRows.push({q:"",h:""}); renderPumpTable(); } };
 $("pUnit").onchange=()=>{
   const nu=parseInt($("pUnit").value,10);
   if(nu!==pumpUnit){                                  // конвертуємо наявні значення Q у нову одиницю
@@ -839,7 +851,7 @@ function showTab(t){
   if(t==="cfg" && !userLoaded){ userLoaded=true; buildRows($("userList"),USER_IDS,false); buildRows($("advList"),ADV_IDS,true); loadSetsList(); loadList(USER_IDS,false); }
   if(t==="cfg" && lastStatus) applyParamLock(lastStatus.standBy != 1);
   if(t==="log"){ if(lastStatus) renderLog(lastStatus); else renderEvents(); }
-  if(t==="wifi"){ wifiStatus(); loadDhcp(); if(!wifiLoaded){ wifiLoaded=true; wifiScan(); } }
+  if(t==="wifi"){ wifiStatus(); loadDhcp(); loadMqtt(); if(!wifiLoaded){ wifiLoaded=true; wifiScan(); } }
 }
 $("clearLog").onclick=()=>{ events=[]; try{localStorage.removeItem("sirioLog");}catch(e){} renderEvents(); };
 
@@ -920,6 +932,23 @@ async function saveDhcp(){
   }catch(e){ alert("Збережено, але модуль міг змінити адресу — відкрий нову."); }
 }
 $("ipSave").onclick=saveDhcp;
+async function loadMqtt(){
+  try{
+    const d=await apiG("/ajax/mqtt");
+    $("mqOn").checked=d.enabled==1; $("mqHost").value=d.host||""; $("mqPort").value=d.port||1883;
+    $("mqUser").value=d.user||""; $("mqPass").value="";
+    $("mqPass").placeholder=d.passSet?"(збережено, не змінювати)":"пароль";
+    $("mqState").textContent=d.enabled!=1?"вимкнено":(d.connected?"підключено":"немає з'єднання");
+  }catch(e){ $("mqState").textContent="–"; }
+}
+async function saveMqtt(){
+  const port=parseInt($("mqPort").value||"1883",10);
+  if(!(port>0&&port<65536)){ alert("Невірний порт."); return; }
+  const data={enabled:$("mqOn").checked?"1":"0",host:$("mqHost").value.trim(),port:String(port),user:$("mqUser").value.trim()};
+  if($("mqPass").value) data.pass=$("mqPass").value;
+  try{ await api("/ajax/mqtt",data); setTimeout(loadMqtt,3000); }catch(e){ alert("Не вдалося зберегти."); }
+}
+$("mqSave").onclick=saveMqtt;
 
 loadPump();                       // щоб показник витрати в заголовку працював до відкриття вкладки
 poll(); setInterval(poll,1000);

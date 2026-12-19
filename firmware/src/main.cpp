@@ -9,13 +9,14 @@
 #include <ESP8266WebServer.h>
 #include <ESP8266HTTPUpdateServer.h>
 #include <EEPROM.h>
+#include <PubSubClient.h>
 #include "webui.h"
 
 #ifndef ATMEGA_BAUD
 #define ATMEGA_BAUD 19200
 #endif
 #define J12 Serial
-static const char* FWVER = "2.0";
+static const char* FWVER = "2.6";
 static const char* ADV_PIN_DEFAULT = "1230";
 static const uint8_t ERR_BASE = 0xDC;     // e0..e13 = пам'ять 0xDC..0xE9
 
@@ -41,7 +42,7 @@ ParamSet sets[SETS_N];
 const int EE_SETS = 128;   // Config < 128 байтів
 
 // --- дані насоса (для оцінки витрати); у EEPROM окремим блоком після сетів ---
-#define PUMP_PTS 8
+#define PUMP_PTS 10      // 10 точок: блок 600..695 (MQTT з 700)
 struct PumpCfg {
   char magic[4];           // "PMP1"
   uint8_t npts;            // к-сть точок кривої (0..PUMP_PTS)
@@ -53,6 +54,30 @@ struct PumpCfg {
 };
 PumpCfg pump;
 const int EE_PUMP = 600;   // сети займають 128..~562
+
+// --- MQTT (розумний дім Budynok) - окремий блок EEPROM після даних насоса ---
+// Вимкнено, доки не задано у веб-морді (вкладка WiFi). Пароль назад не віддаємо.
+struct MqttCfg {
+  char magic[4];           // "MQT1"
+  uint8_t enabled;
+  char host[40];
+  uint16_t port;
+  char user[24];
+  char pass[48];
+};
+MqttCfg mq;
+const int EE_MQTT = 700;   // насос займає 600..695
+
+// --- облік води (гідроакумулятор + крива насоса); блок після MQTT (700..~824) ---
+struct WaterCfg {
+  char magic[4];           // "WAT1"
+  float tankL;             // повний об'єм гідроакумулятора, л
+  float pre;               // тиск попередньої накачки повітря, бар
+  float depthEff;          // навчена ефективна глибина, м (NAN = ще не навчено)
+  uint16_t learnN;         // скільки циклів навчання
+};
+WaterCfg wat;
+const int EE_WATER = 840;
 
 void saveCfg() { EEPROM.put(0, cfg); EEPROM.commit(); }
 void saveSets() {
@@ -79,6 +104,23 @@ void loadCfg() {
   }
 }
 
+void saveMqttCfg() { memcpy(mq.magic, "MQT1", 4); EEPROM.put(EE_MQTT, mq); EEPROM.commit(); }
+void loadMqttCfg() {
+  EEPROM.get(EE_MQTT, mq);
+  if (memcmp(mq.magic, "MQT1", 4) != 0) {
+    memset(&mq, 0, sizeof(mq)); mq.port = 1883; saveMqttCfg();
+  }
+  mq.host[sizeof(mq.host) - 1] = 0; mq.user[sizeof(mq.user) - 1] = 0; mq.pass[sizeof(mq.pass) - 1] = 0;
+  if (!mq.port) mq.port = 1883;
+}
+
+void saveWater() { memcpy(wat.magic, "WAT1", 4); EEPROM.put(EE_WATER, wat); EEPROM.commit(); }
+void loadWater() {
+  EEPROM.get(EE_WATER, wat);
+  if (memcmp(wat.magic, "WAT1", 4) != 0 || !(wat.tankL > 0) || !(wat.tankL < 2000)) {
+    memset(&wat, 0, sizeof(wat)); wat.tankL = 24; wat.pre = 2.7f; wat.depthEff = NAN; wat.learnN = 0; saveWater();
+  }
+}
 void savePump() { memcpy(pump.magic, "PMP1", 4); EEPROM.put(EE_PUMP, pump); EEPROM.commit(); }
 void loadPump() {
   EEPROM.get(EE_PUMP, pump);
@@ -145,24 +187,41 @@ void pollStatus() {
     if (first) { atmegaOk = true; first = false; }
   }
 }
+bool elogComplete = false;             // останнє опитування прочитало всі 14 лічильників
 void pollSlow() {                      // журнал помилок + одиниця виміру
-  uint8_t v;
-  for (uint8_t i = 0; i < 14; i++) if (readMem(ERR_BASE + i, &v)) elog[i] = v;
+  uint8_t v, ok = 0;
+  for (uint8_t i = 0; i < 14; i++) if (readMem(ERR_BASE + i, &v)) { elog[i] = v; ok++; }
+  elogComplete = (ok == 14);
   if (readMem(6, &v)) unitParam = v;
 }
 uint16_t be(uint8_t reg) { return ((uint16_t)regv[reg][1] << 8) | regv[reg][2]; }
+// Живі значення (прив'язано 19.12.2026 на робочому насосі, звірено з load_controller):
+//   0x21 d2 = тиск, 0.1 бар;  0x22 d2 = поточна частота, Гц;  0x23 d2 = струм, 0.1 А;
+//   0x24 d1d2 BE = напруга живлення, сире / 3.1 (≈, просідає під навантаженням);
+//   0x26 d2 біт 0x08 = мотор крутиться;  0x26 d0 біт 0x10 = активна аварія (0x80 = увімкнено, не мотор!).
+extern double waterL; extern float flowNow;   // облік води (визначено нижче)
+bool motorRun() { return (regv[0x26][2] & 0x08) != 0; }
+bool alarmOn() { return (regv[0x26][0] & 0x10) != 0; }
+int voltV() { return (int)((be(0x24) * 10UL + 15) / 31); }
+int8_t lastErr = -1;                   // номер аварії, лічильник якої щойно зріс (-1 = невідомо)
+uint32_t lastErrMs = 0, alarmRiseMs = 0;
+bool alarmPrev = false;
+int errNumber() {                      // номер активної аварії: лише якщо лічильник зріс поряд у часі з аварією
+  if (!alarmOn()) return 0;
+  if (lastErr >= 0 && (int32_t)(lastErrMs - alarmRiseMs) > -30000 && (int32_t)(lastErrMs - alarmRiseMs) < 30000) return lastErr;
+  return -1;
+}
 
 // ---------------- /ajax обробники ----------------
 void sendJson(const String& s) { server.send(200, "application/json", s); }
 
-void handleStatus() {
+String buildStatusJson() {
   uint8_t fl0 = regv[0x26][0], fl2 = regv[0x26][2];
   String s = "{\"key\":1";
   s += ",\"standBy\":" + String((fl0 & 0x20) ? 1 : 0);
-  s += ",\"motorOn\":" + String((fl0 & 0x80) ? 1 : 0);
-  // errorActive поки false: fl2&0x20 виявився бітом "зупинено", а не аварії.
-  // Активну аварію мапувати на РЕАЛЬНІЙ аварії (дивитись fl26 + peek), тоді ввімкнути 3-й стан кнопки.
-  s += ",\"flagError\":0,\"errorActive\":false,\"errorNumber\":0";
+  s += ",\"motorOn\":" + String(motorRun() ? 1 : 0);
+  s += ",\"flagError\":" + String(alarmOn() ? 1 : 0) + ",\"errorActive\":" + String(alarmOn() ? "true" : "false");
+  s += ",\"errorNumber\":" + String(errNumber());
   s += ",\"extEnabled\":" + String((fl2 & 0x02) ? 1 : 0);
   s += ",\"barOrPsi\":" + String(unitParam == 10 ? 1 : 0);
   s += ",\"setPointPress\":" + String(regv[0x21][1]);
@@ -171,15 +230,17 @@ void handleStatus() {
   s += ",\"amp\":" + String(regv[0x23][2]);
   s += ",\"tempIgbt\":" + String(regv[0x25][1]);
   s += ",\"temp\":" + String(regv[0x25][2]);
-  s += ",\"press\":0,\"freq\":0,\"volt\":0";   // TODO: прив'язати на робочому насосі
+  s += ",\"press\":" + String(regv[0x21][2]) + ",\"freq\":" + String(regv[0x22][2]) + ",\"volt\":" + String(voltV());
+  s += ",\"flowLpm\":" + String(flowNow, 2) + ",\"waterL\":" + String(waterL, 1);
   s += ",\"hPowerOn\":" + String(be(0x45));
   s += ",\"hPowerRunning\":" + String(be(0x46));
   s += ",\"nrStarts\":" + String(be(0x47));
   s += ",\"fl26\":\"" + String(fl0, HEX) + "," + String(regv[0x26][1], HEX) + "," + String(fl2, HEX) + "\"";   // debug прапорців
   for (int i = 0; i < 14; i++) s += ",\"e" + String(i) + "\":" + String(elog[i]);
   s += "}";
-  sendJson(s);
+  return s;
 }
+void handleStatus() { sendJson(buildStatusJson()); }
 
 bool loggedIn = false;
 
@@ -221,6 +282,19 @@ void handlePeek() {                 // налагодження: прочита�
   uint8_t v;
   bool ok = (addr >= 0 && addr < 256 && readMem((uint8_t)addr, &v));
   sendJson("{\"addr\":" + String(addr) + ",\"ok\":" + (ok ? "true" : "false") + ",\"value\":" + (ok ? String(v) : String(-1)) + "}");
+}
+
+void handleRaw() {                  // налагодження: сирі байти регістрів статусу ATmega (лише читання)
+  static const uint8_t regs[] = { 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x45, 0x46, 0x47 };
+  String s = "{\"ms\":" + String(millis()) + ",\"ok\":" + String(atmegaOk ? 1 : 0) + ",\"r\":{";
+  bool first = true;
+  for (uint8_t g : regs) {
+    if (!first) s += ",";
+    first = false;
+    s += "\"" + String(g, HEX) + "\":[" + String(regv[g][0]) + "," + String(regv[g][1]) + "," + String(regv[g][2]) + "]";
+  }
+  s += "}}";
+  sendJson(s);
 }
 
 // ---------------- набори параметрів (сети) ----------------
@@ -321,6 +395,274 @@ void handleSetPump() {                 // POST depth= fn= qunit= q=(csv, л/хв
   sendJson("{\"result\":true,\"npts\":" + String(n) + "}");
 }
 
+// ---------------- MQTT ----------------
+// Теми budynok/sirio/: online (LWT, retained), state (retained, той самий JSON, що
+// /ajax/get-registers?key=001), tele (раз на 5 с), event:
+//   {"type":"state","item":"pump","on":true,"age_s":1.0} - мотор запустився/зупинився;
+//   {"type":"alarm","code":3,"count":5} - лічильник аварії E3 зріс (count - новий).
+// У tele "tl":{"pump":[on, age_s]} - звірка стану (сервер Budynok веде хронологію).
+WiFiClient mqNet;
+PubSubClient mqtt(mqNet);
+uint32_t mqLastTry = 0, mqBackoff = 5000, mqLastTele = 0, mqLastState = 0;
+bool mqWasConnected = false;
+// Насос (мотор) для хронології: стан, момент зміни, очікування підтвердження (1 с).
+bool pumpOn = false, pumpKnown = false;
+uint32_t pumpChangedMs = 0, pumpPendingMs = 0;
+const uint32_t PUMP_DEBOUNCE_MS = 1000;
+#define EV_OUTBOX 8
+struct MqEvent { uint8_t kind; uint8_t code; uint8_t count; bool on; uint32_t ms; };  // kind 0 = насос, 1 = аварія
+MqEvent evq[EV_OUTBOX]; uint8_t evHead = 0, evCount = 0;
+uint8_t elogBase[14]; bool elogValid = false;
+
+void queueEvent(const MqEvent& e) {
+  evq[evHead] = e; evHead = (evHead + 1) % EV_OUTBOX;
+  if (evCount < EV_OUTBOX) evCount++;
+}
+
+String mqTopic(const char* leaf) { return String("budynok/sirio/") + leaf; }
+
+void pumpTrack() {                    // кожні 500 мс після опитування ATmega
+  if (!atmegaOk) return;
+  bool al = alarmOn();
+  if (al && !alarmPrev) alarmRiseMs = millis() ? millis() : 1;
+  alarmPrev = al;
+  bool raw = motorRun();
+  uint32_t now = millis();
+  if (raw == pumpOn) { pumpPendingMs = 0; pumpKnown = true; return; }
+  if (!pumpPendingMs) { pumpPendingMs = now ? now : 1; return; }
+  if (now - pumpPendingMs < PUMP_DEBOUNCE_MS) return;
+  pumpOn = raw; pumpKnown = true; pumpChangedMs = pumpPendingMs; pumpPendingMs = 0;
+  MqEvent e = {0, 0, 0, raw, pumpChangedMs}; queueEvent(e);
+  mqLastTele = 0;                     // і tele одразу
+}
+
+void alarmTrack() {                   // після pollSlow (лічильники аварій)
+  if (!elogComplete) return;          // неповний знімок - не порівнюємо (хибна "аварія")
+  if (!elogValid) { memcpy(elogBase, elog, 14); elogValid = true; return; }
+  for (uint8_t i = 0; i < 14; i++) {
+    if (elog[i] > elogBase[i]) { MqEvent e = {1, i, elog[i], false, millis()}; queueEvent(e); lastErr = i; lastErrMs = millis(); }
+    elogBase[i] = elog[i];
+  }
+}
+
+// ---------------- облік води ----------------
+// Насос стоїть: витрата = спад об'єму води в баку (закон Бойля) за тиском, що встоявся.
+// Короткий пуск (циклування): витрата під час роботи = темп попередньої паузи; цикл
+// водночас навчає ефективну глибину (крива насоса має дати стільки ж, скільки прийняв бак).
+// Довга робота (>60 с, великий розбір): витрата = паспортна крива Q(f, глибина + тиск).
+// Тиск на датчику під час роботи завищений тертям у трубах, тому бак міряємо лише після
+// заспокоєння (WSETTLE_MS після зупинки).
+const uint32_t WSETTLE_MS = 10000, WLONG_MS = 60000;
+double waterL = 0;                     // л від старту модуля (сервер рахує прирости)
+float qRate = 0, flowNow = 0;          // л/хв: темп останньої паузи; поточна оцінка
+uint8_t wst = 0;                       // 0 = пауза, 1 = робота, 2 = заспокоєння
+bool wInit = false;
+uint32_t wLastMs = 0, offStartMs = 0, runStartMs = 0, stopMs = 0;
+float vwRef = 0, offStartVw = 0, vwStart = 0;
+double curveL = 0, addedRunL = 0;
+#define WS_N 140
+struct WSample { uint8_t f, p; uint16_t dt; };
+WSample wsmp[WS_N]; uint8_t wsN = 0;
+
+float vwOf(float pBar) {               // вода в баку при тиску pBar (надлишковий), л
+  if (pBar <= wat.pre) return 0;
+  return wat.tankL * (1.0f - (wat.pre + 1.013f) / (pBar + 1.013f));
+}
+bool curveOk() { return pump.npts >= 2 && pump.fn > 0; }
+float depthUsed() {                    // ручна глибина (вкладка «Насос») має пріоритет над навченою
+  if (pump.depth != 0) return pump.depth;
+  return isnan(wat.depthEff) ? 10.0f : wat.depthEff;
+}
+float qCurve(float f, float head) {    // л/хв за кривою, масштабованою законами подібності
+  if (!curveOk() || f <= 0) return 0;
+  float k = f / pump.fn, h0 = pump.h[0] * k * k;
+  if (head >= h0) return 0;
+  for (int i = 1; i < pump.npts; i++) {
+    float hi = pump.h[i] * k * k, hp = pump.h[i - 1] * k * k;
+    if (head >= hi) { float t = (hp - head) / ((hp - hi) != 0 ? (hp - hi) : 1); return (pump.q[i - 1] + t * (pump.q[i] - pump.q[i - 1])) * k; }
+  }
+  return pump.q[pump.npts - 1] * k;
+}
+double curveVol(float depth) {         // л за записаний пуск за кривою при заданій глибині
+  double v = 0;
+  for (int i = 0; i < wsN; i++) v += qCurve(wsmp[i].f, depth + wsmp[i].p / 10.0f * 10.197f) * wsmp[i].dt / 60000.0;
+  return v;
+}
+void waterLearn(double pumped) {       // підібрати глибину, за якої крива дає pumped
+  if (!curveOk() || wsN < 6 || pumped < 0.8) return;
+  float lo = -30, hi = 150;
+  if (curveVol(lo) < pumped || curveVol(hi) > pumped) return;   // поза межами - не вчимося
+  for (int it = 0; it < 30; it++) { float mid = (lo + hi) / 2; if (curveVol(mid) > pumped) lo = mid; else hi = mid; }
+  float d = (lo + hi) / 2;
+  wat.depthEff = isnan(wat.depthEff) ? d : wat.depthEff * 0.8f + d * 0.2f;
+  wat.learnN++;
+  if (wat.learnN <= 3 || wat.learnN % 20 == 0) saveWater();       // рідко пишемо флеш
+}
+void waterTick() {                     // після кожного pollStatus (~500 мс)
+  if (!atmegaOk) return;
+  uint32_t now = millis();
+  float P = regv[0x21][2] / 10.0f; uint8_t f = regv[0x22][2]; bool run = motorRun();
+  float vw = vwOf(P);
+  if (!wInit) { wInit = true; wLastMs = now; vwRef = offStartVw = vw; offStartMs = now; wst = run ? 1 : 0; runStartMs = now; return; }
+  uint32_t dt = now - wLastMs; wLastMs = now;
+  if (dt > 5000) dt = 5000;            // після затримки зв'язку не екстраполюємо довго
+  if (wst == 0) {
+    if (run) { wst = 1; runStartMs = now; vwStart = vwRef; curveL = 0; addedRunL = 0; wsN = 0; }
+    else {
+      if (vw < vwRef) { waterL += vwRef - vw; vwRef = vw; }
+      if (now - offStartMs >= 20000) qRate = (offStartVw - vwRef) / ((now - offStartMs) / 60000.0f);
+      flowNow = qRate;
+      return;
+    }
+  }
+  float qc = qCurve(f, depthUsed() + P * 10.197f);
+  if (wst == 1) {
+    curveL += qc * dt / 60000.0;
+    if (wsN < WS_N) { wsmp[wsN].f = f; wsmp[wsN].p = regv[0x21][2]; wsmp[wsN].dt = (uint16_t)dt; wsN++; }
+    double add = (now - runStartMs > WLONG_MS && curveOk()) ? qc * dt / 60000.0 : qRate * dt / 60000.0;
+    waterL += add; addedRunL += add;
+    flowNow = (now - runStartMs > WLONG_MS && curveOk()) ? qc : qRate;
+    if (!run) { wst = 2; stopMs = now; }
+    return;
+  }
+  // wst == 2: заспокоєння після зупинки
+  if (run) { wst = 1; return; }                       // перезапуск - той самий пуск
+  double add = qRate * dt / 60000.0; waterL += add; addedRunL += add; flowNow = qRate;
+  if (now - stopMs < WSETTLE_MS) return;
+  float vwSet = vw;
+  uint32_t runMs = stopMs - runStartMs;
+  if (runMs > WLONG_MS && curveOk()) {                // довгий пуск: споживання = подача - приріст у баку
+    double cons = curveL - (vwSet - vwStart) + qRate * (now - stopMs) / 60000.0;
+    if (cons < 0) cons = 0;
+    waterL += cons - addedRunL;
+  } else {
+    double pumped = (vwSet - vwStart) + qRate * (now - runStartMs) / 60000.0;
+    waterLearn(pumped);
+  }
+  wst = 0; vwRef = offStartVw = vwSet; offStartMs = now;
+}
+void handleWater() {                   // GET - стан/налаштування; POST tankL= pre= [relearn=1]
+  if (server.method() == HTTP_POST) {
+    if (server.hasArg("tankL")) { float v = server.arg("tankL").toFloat(); if (v > 0 && v < 2000) wat.tankL = v; }
+    if (server.hasArg("pre")) { float v = server.arg("pre").toFloat(); if (v >= 0 && v < 10) wat.pre = v; }
+    if (server.arg("relearn") == "1") { wat.depthEff = NAN; wat.learnN = 0; }
+    saveWater();
+  }
+  String s = "{\"tankL\":" + String(wat.tankL, 1) + ",\"pre\":" + String(wat.pre, 2);
+  s += ",\"depthEff\":" + (isnan(wat.depthEff) ? String("null") : String(wat.depthEff, 1));
+  s += ",\"learnN\":" + String(wat.learnN) + ",\"depthUsed\":" + String(depthUsed(), 1);
+  s += ",\"depthManual\":" + String(pump.depth != 0 ? "true" : "false");
+  s += ",\"flowLpm\":" + String(flowNow, 2) + ",\"qRate\":" + String(qRate, 2);
+  s += ",\"waterL\":" + String(waterL, 2) + ",\"state\":" + String(wst) + ",\"curve\":" + String(curveOk() ? "true" : "false") + "}";
+  sendJson(s);
+}
+
+String buildTeleJson() {
+  uint32_t now = millis();
+  String s = "{\"atmega_ok\":" + String(atmegaOk ? 1 : 0);
+  s += ",\"motor_on\":" + String(motorRun() ? 1 : 0);
+  s += ",\"alarm\":" + String(alarmOn() ? 1 : 0) + ",\"err\":" + String(errNumber());
+  s += ",\"stand_by\":" + String((regv[0x26][0] & 0x20) ? 1 : 0);
+  s += ",\"amp\":" + String(regv[0x23][2] / 10.0f, 1);
+  s += ",\"amp_max\":" + String(regv[0x23][1] / 10.0f, 1);
+  s += ",\"volt\":" + String(voltV()) + ",\"freq\":" + String(regv[0x22][2]) + ",\"press\":" + String(regv[0x21][2] / 10.0f, 1);
+  s += ",\"temp\":" + String(regv[0x25][2]);
+  s += ",\"temp_igbt\":" + String(regv[0x25][1]);
+  s += ",\"flow\":" + String(flowNow, 2) + ",\"water_l\":" + String(waterL, 2);
+  s += ",\"h_on\":" + String(be(0x45));
+  s += ",\"h_run\":" + String(be(0x46));
+  s += ",\"starts\":" + String(be(0x47));
+  if (elogValid) {
+    s += ",\"e\":[";
+    for (int i = 0; i < 14; i++) { if (i) s += ","; s += String(elog[i]); }
+    s += "]";
+  }
+  if (pumpKnown) s += ",\"tl\":{\"pump\":[" + String(pumpOn ? 1 : 0) + "," + String((now - pumpChangedMs) / 1000.0f, 1) + "]}";
+  s += ",\"rssi\":" + String(WiFi.RSSI());
+  s += ",\"uptime\":" + String(now / 1000);
+  s += "}";
+  return s;
+}
+
+void drainEvents() {
+  while (evCount && mqtt.connected()) {
+    const MqEvent& e = evq[(evHead + EV_OUTBOX - evCount) % EV_OUTBOX];
+    String s;
+    if (e.kind == 0)
+      s = "{\"type\":\"state\",\"item\":\"pump\",\"on\":" + String(e.on ? "true" : "false") +
+          ",\"age_s\":" + String((millis() - e.ms) / 1000.0f, 1) + "}";
+    else
+      s = "{\"type\":\"alarm\",\"code\":" + String(e.code) + ",\"count\":" + String(e.count) + "}";
+    if (!mqtt.publish(mqTopic("event").c_str(), s.c_str(), false)) break;
+    evCount--;
+  }
+}
+
+void mqttService() {
+  if (!mq.enabled || !mq.host[0] || WiFi.status() != WL_CONNECTED) {
+    if (mqtt.connected()) mqtt.disconnect();
+    mqWasConnected = false;
+    return;
+  }
+  uint32_t now = millis();
+  if (!mqtt.connected()) {
+    mqWasConnected = false;
+    if (mqLastTry && now - mqLastTry < mqBackoff) return;
+    mqLastTry = now ? now : 1;
+    mqtt.setServer(mq.host, mq.port);
+    String cid = "sirio-" + String(ESP.getChipId(), HEX);
+    if (mqtt.connect(cid.c_str(), mq.user, mq.pass, mqTopic("online").c_str(), 1, true, "0")) {
+      mqBackoff = 5000;
+      mqtt.publish(mqTopic("online").c_str(), "1", true);
+      mqLastTele = mqLastState = 0;
+    } else {
+      mqBackoff = mqBackoff < 60000 ? mqBackoff * 2 : 60000;
+      return;
+    }
+  }
+  mqWasConnected = true;
+  mqtt.loop();
+  drainEvents();
+  if (!atmegaOk) return;              // без живих даних частотника стан не публікуємо
+  // v2.6: поки мотор крутиться або є аварія - щосекунди, у простої - як раніше
+  // (tele 5 с, state 10 с). Зміна мотора/аварії або тиску на >=0.2 бар - одразу.
+  bool busy = motorRun() || alarmOn();
+  static int8_t mqPrevMotor = -1, mqPrevAlarm = -1;
+  static int16_t mqPrevPress = -100;
+  int16_t pr = regv[0x21][2];
+  if ((int8_t)motorRun() != mqPrevMotor || (int8_t)alarmOn() != mqPrevAlarm || abs(pr - mqPrevPress) >= 2) {
+    mqPrevMotor = motorRun(); mqPrevAlarm = alarmOn(); mqPrevPress = pr;
+    mqLastTele = mqLastState = 0;
+  }
+  uint32_t teleMs = busy ? 1000 : 5000, stateMs = busy ? 1000 : 10000;
+  if (!mqLastTele || now - mqLastTele >= teleMs) {
+    mqLastTele = now ? now : 1;
+    mqtt.publish(mqTopic("tele").c_str(), buildTeleJson().c_str(), false);
+  }
+  if (!mqLastState || now - mqLastState >= stateMs) {
+    mqLastState = now ? now : 1;
+    mqtt.publish(mqTopic("state").c_str(), buildStatusJson().c_str(), true);
+  }
+}
+
+void handleMqtt() {                   // GET - налаштування; POST - зберегти
+  if (server.method() == HTTP_POST && server.hasArg("enabled")) {
+    mq.enabled = server.arg("enabled").toInt() ? 1 : 0;
+    strlcpy(mq.host, server.arg("host").c_str(), sizeof(mq.host));
+    long port = server.arg("port").toInt(); mq.port = (port > 0 && port < 65536) ? port : 1883;
+    strlcpy(mq.user, server.arg("user").c_str(), sizeof(mq.user));
+    if (server.hasArg("pass")) strlcpy(mq.pass, server.arg("pass").c_str(), sizeof(mq.pass));
+    saveMqttCfg();
+    if (mqtt.connected()) mqtt.disconnect();
+    mqLastTry = 0; mqBackoff = 5000;
+  }
+  String s = "{\"enabled\":" + String(mq.enabled) + ",\"host\":\"" + String(mq.host) + "\"";
+  s += ",\"port\":" + String(mq.port) + ",\"user\":\"" + String(mq.user) + "\"";
+  s += ",\"passSet\":" + String(mq.pass[0] ? "true" : "false");
+  s += ",\"connected\":" + String(mqtt.connected() ? "true" : "false") + "}";
+  sendJson(s);
+}
+
 void handleLogin() {
   loggedIn = (server.arg("pin") == cfg.pin);
   sendJson(String("{\"logged\":") + (loggedIn ? "true" : "false") + "}");
@@ -397,6 +739,8 @@ void setup() {
   EEPROM.begin(1024);
   loadCfg();
   loadPump();
+  loadMqttCfg();
+  loadWater();
   J12.begin(ATMEGA_BAUD);
   memset(regv, 0, sizeof(regv)); memset(elog, 0, sizeof(elog));
 
@@ -419,6 +763,8 @@ void setup() {
   server.on("/ajax/get-dhcp", handleGetDhcp);
   server.on("/ajax/get-status", handleGetStatusNet);
   server.on("/ajax/peek", handlePeek);
+  server.on("/ajax/raw", handleRaw);
+  server.on("/ajax/water", handleWater);
   server.on("/ajax/sets", handleSets);
   server.on("/ajax/set-create", handleSetCreate);
   server.on("/ajax/set-rename", handleSetRename);
@@ -428,14 +774,20 @@ void setup() {
   server.on("/ajax/set-apply", handleSetApply);
   server.on("/ajax/get-pump", handleGetPump);
   server.on("/ajax/set-pump", handleSetPump);
+  server.on("/ajax/mqtt", handleMqtt);
   httpUpdater.setup(&server, "/update", "admin", cfg.pin);
   server.begin();
+  mqtt.setBufferSize(1200);           // state ~700 Б
+  mqtt.setKeepAlive(15);              // брокер помітить зникнення за ~22 с (LWT)
+  mqtt.setSocketTimeout(3);
+  mqNet.setTimeout(3000);
 }
 
 uint32_t lastPoll = 0, lastSlow = 0;
 void loop() {
   server.handleClient();
   uint32_t now = millis();
-  if (now - lastPoll >= 500) { lastPoll = now; pollStatus(); }
-  if (atmegaOk && now - lastSlow >= 5000) { lastSlow = now; pollSlow(); }
+  if (now - lastPoll >= 500) { lastPoll = now; pollStatus(); pumpTrack(); waterTick(); }
+  if (atmegaOk && now - lastSlow >= 5000) { lastSlow = now; pollSlow(); alarmTrack(); }
+  mqttService();
 }

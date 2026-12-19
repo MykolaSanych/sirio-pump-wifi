@@ -50,6 +50,27 @@ value matches (same as pressing +/- on the panel).
 status registers; they most likely live at some ATmega memory addresses readable
 via op 0x31 — map them with a live (running) pump, when they are non-zero.
 
+## Live values on a working pump (mapped 2026-12-19, firmware v2.3)
+
+Mapped on a running drive by logging all raw bytes (`/ajax/raw`) through two pump starts and
+cross-checking against an independent line-side power meter.
+
+| Field | Where | Scale | Evidence |
+|---|---|---|---|
+| Pressure | reg 0x21 d2 | 0.1 bar (same unit as the setpoint in d1) | 0.9 → 4.5 bar during a start, cut-off above setpoint |
+| Output frequency | reg 0x22 d2 | Hz (d1 = max frequency) | ramps 30 → 45 Hz, 0 when stopped |
+| Motor current | reg 0x23 d2 | 0.1 A (d1 = Imax) | up to 7.2 A while the line side drew ~955 W |
+| Supply voltage | reg 0x24 d1d2 big-endian | ≈ raw / 3.1 V (approximate) | ~560 at 184 V AC, ~665 at 208 V AC; sags under load |
+| Motor running | reg 0x26 d2 bit 0x08 | flag | set only while frequency > 0 |
+| Alarm active | reg 0x26 d0 bit 0x10 | flag | d0 = 0x90 in a dry-run lockout, 0x80 after reset |
+
+Notes:
+- reg 0x26 d0 bit 0x80 means "drive enabled", **not** "motor running" (it stays set in alarm and at rest).
+- reg 0x26 d2 bit 0x20 appears once pressure is reached and stays set while stopped.
+- The active alarm number is not in the status registers. The firmware infers it from which error
+  counter (memory 0xDC + n) increments around the alarm onset; `errorNumber` is -1 when unknown.
+- The memory readable with op 0x31 is the EEPROM image (parameters, copy, counters) — static, no live values.
+
 ## Memory read (op 0x31) — the real way to read parameters
 
 Op 0x31 reads **any single byte of the ATmega's config/EEPROM memory** by address
