@@ -16,7 +16,7 @@
 #define ATMEGA_BAUD 19200
 #endif
 #define J12 Serial
-static const char* FWVER = "2.6";
+static const char* FWVER = "2.7";
 static const char* ADV_PIN_DEFAULT = "1230";
 static const uint8_t ERR_BASE = 0xDC;     // e0..e13 = пам'ять 0xDC..0xE9
 
@@ -458,6 +458,7 @@ float qRate = 0, flowNow = 0;          // л/хв: темп останньої �
 uint8_t wst = 0;                       // 0 = пауза, 1 = робота, 2 = заспокоєння
 bool wInit = false;
 uint32_t wLastMs = 0, offStartMs = 0, runStartMs = 0, stopMs = 0;
+float vwPrevRun = 0, dvEma = 0;        // л, л/хв: темп наповнення бака під час роботи (згладжений)
 float vwRef = 0, offStartVw = 0, vwStart = 0;
 double curveL = 0, addedRunL = 0;
 #define WS_N 140
@@ -469,7 +470,13 @@ float vwOf(float pBar) {               // вода в баку при тиску
   return wat.tankL * (1.0f - (wat.pre + 1.013f) / (pBar + 1.013f));
 }
 bool curveOk() { return pump.npts >= 2 && pump.fn > 0; }
-float depthUsed() {                    // ручна глибина (вкладка «Насос») має пріоритет над навченою
+// v2.7: навчена ефективна глибина (з наповнення бака) - головна, щойно набралось
+// WLEARN_MIN замірів; ручна (вкладка «Насос») - лише стартова, поки навченої нема.
+// Ручні 30 м при уставці 6 бар і fmax 45 Гц давали за кривою нуль подачі.
+const uint16_t WLEARN_MIN = 5;
+bool depthLearned() { return !isnan(wat.depthEff) && wat.learnN >= WLEARN_MIN; }
+float depthUsed() {
+  if (depthLearned()) return wat.depthEff;
   if (pump.depth != 0) return pump.depth;
   return isnan(wat.depthEff) ? 10.0f : wat.depthEff;
 }
@@ -507,7 +514,7 @@ void waterTick() {                     // після кожного pollStatus (
   uint32_t dt = now - wLastMs; wLastMs = now;
   if (dt > 5000) dt = 5000;            // після затримки зв'язку не екстраполюємо довго
   if (wst == 0) {
-    if (run) { wst = 1; runStartMs = now; vwStart = vwRef; curveL = 0; addedRunL = 0; wsN = 0; }
+    if (run) { wst = 1; runStartMs = now; vwStart = vwRef; curveL = 0; addedRunL = 0; wsN = 0; vwPrevRun = vw; dvEma = 0; }
     else {
       if (vw < vwRef) { waterL += vwRef - vw; vwRef = vw; }
       if (now - offStartMs >= 20000) qRate = (offStartVw - vwRef) / ((now - offStartMs) / 60000.0f);
@@ -521,7 +528,22 @@ void waterTick() {                     // після кожного pollStatus (
     if (wsN < WS_N) { wsmp[wsN].f = f; wsmp[wsN].p = regv[0x21][2]; wsmp[wsN].dt = (uint16_t)dt; wsN++; }
     double add = (now - runStartMs > WLONG_MS && curveOk()) ? qc * dt / 60000.0 : qRate * dt / 60000.0;
     waterL += add; addedRunL += add;
-    flowNow = (now - runStartMs > WLONG_MS && curveOk()) ? qc : qRate;
+    // Показ витрати (споживання): подача за кривою мінус наповнення бака. Похідну
+    // об'єму згладжуємо (~4 с) - зсув датчика тиску на роботі в похідній зникає.
+    if (dt > 0) {
+      float dv = (vw - vwPrevRun) / (dt / 60000.0f);
+      float a = dt / 4000.0f; if (a > 1) a = 1;
+      dvEma += (dv - dvEma) * a;
+    }
+    vwPrevRun = vw;
+    if (curveOk() && now - runStartMs > 3000) {
+      float c = qc - dvEma;
+      if (c < 0) c = 0;
+      if (c > qc) c = qc;
+      flowNow = c;
+    } else {
+      flowNow = qRate;
+    }
     if (!run) { wst = 2; stopMs = now; }
     return;
   }
@@ -552,6 +574,7 @@ void handleWater() {                   // GET - стан/налаштуванн�
   s += ",\"depthEff\":" + (isnan(wat.depthEff) ? String("null") : String(wat.depthEff, 1));
   s += ",\"learnN\":" + String(wat.learnN) + ",\"depthUsed\":" + String(depthUsed(), 1);
   s += ",\"depthManual\":" + String(pump.depth != 0 ? "true" : "false");
+  s += ",\"depthSrc\":\"" + String(depthLearned() ? "learned" : (pump.depth != 0 ? "manual" : "default")) + "\"";
   s += ",\"flowLpm\":" + String(flowNow, 2) + ",\"qRate\":" + String(qRate, 2);
   s += ",\"waterL\":" + String(waterL, 2) + ",\"state\":" + String(wst) + ",\"curve\":" + String(curveOk() ? "true" : "false") + "}";
   sendJson(s);
